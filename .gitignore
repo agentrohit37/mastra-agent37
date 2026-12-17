@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.local/
+*.tgz
+.env*
+test-instances.log
+REPORT.md
+MASTRA-ISSUE-DRAFT.md

@@ -1,0 +1,51 @@
+name: Publish to npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version in package.json
+        type: string
+        required: true
+      publisher:
+        description: Agent37 npm username that owns the release token
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'agent37-platform/mastra-agent37' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check the package, repository and version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          test "$(node -p 'require("./package.json").name')" = '@agent37/mastra'
+          test "$(node -p 'require("./package.json").repository.url')" = "git+https://github.com/$GITHUB_REPOSITORY.git"
+          test "$(node -p 'require("./package.json").version')" = "$VERSION"
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm pack --dry-run
+      - name: Verify publisher and publish with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PUBLISHER: ${{ inputs.publisher }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN" || { echo "Publishing disabled until NPM_TOKEN is configured"; exit 1; }
+          test "$(npm whoami)" = "$PUBLISHER"
+          npm publish --ignore-scripts --provenance --access public
