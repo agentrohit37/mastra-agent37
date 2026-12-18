@@ -1,4 +1,4 @@
-# @agent37/mastra
+# mastra-agent37
 
 Give a [Mastra](https://mastra.ai/docs/sandbox/overview) agent a persistent [Agent37](https://www.agent37.com/docs) Linux sandbox. The agent can run commands, install packages and leave files for its next session. Your app talks to Agent37 over HTTPS.
 
@@ -7,7 +7,7 @@ Give a [Mastra](https://mastra.ai/docs/sandbox/overview) agent a persistent [Age
 Use Node.js 22.13+ and `@mastra/core` 1.80 or later in the 1.x series.
 
 ```sh
-npm install @agent37/mastra @mastra/core@^1.80.0 zod
+npm install mastra-agent37 @mastra/core@^1.80.0 zod
 ```
 
 Set `AGENT37_API_KEY` on your server using an [Agent37 API key](https://www.agent37.com/dashboard/cloud/api-keys). The example below uses `OPENAI_API_KEY` for the model. To use the same Agent37 key for both, follow the [Mastra guide](./agent37-mastra-guide.md).
@@ -17,7 +17,7 @@ Set `AGENT37_API_KEY` on your server using an [Agent37 API key](https://www.agen
 ```ts
 import { Agent } from '@mastra/core/agent';
 import { Workspace } from '@mastra/core/workspace';
-import { Agent37Sandbox } from '@agent37/mastra';
+import { Agent37Sandbox } from 'mastra-agent37';
 
 const sandbox = new Agent37Sandbox();
 const workspace = new Workspace({ sandbox });
@@ -43,7 +43,7 @@ try {
 ## Resume a project
 
 ```ts
-import { Agent37Sandbox } from '@agent37/mastra';
+import { Agent37Sandbox } from 'mastra-agent37';
 
 const first = new Agent37Sandbox();
 await first.start();

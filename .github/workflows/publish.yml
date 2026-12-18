@@ -35,7 +35,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          test "$(node -p 'require("./package.json").name')" = '@agent37/mastra'
+          test "$(node -p 'require("./package.json").name')" = 'mastra-agent37'
           test "$(node -p 'require("./package.json").repository.url')" = "git+https://github.com/$GITHUB_REPOSITORY.git"
           test "$(node -p 'require("./package.json").version')" = "$VERSION"
       - run: npm ci --ignore-scripts

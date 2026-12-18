@@ -12,7 +12,7 @@ Give a [Mastra agent](https://mastra.ai/docs/sandbox/overview) a Linux sandbox. 
 Use Node.js 22.13 or newer, an [API key](https://www.agent37.com/dashboard/cloud/api-keys) and a funded [workspace wallet](https://www.agent37.com/docs/agents-api/billing). Set `AGENT37_API_KEY` in your server environment.
 
 ```bash
-npm install @agent37/mastra @mastra/core@^1.80.0 @ai-sdk/openai@^3 zod
+npm install mastra-agent37 @mastra/core@^1.80.0 @ai-sdk/openai@^3 zod
 ```
 
 ## Run the agent
@@ -23,7 +23,7 @@ Save this as `analyst.mjs`. The agent reads a file you upload and writes the res
 import { createOpenAI } from '@ai-sdk/openai';
 import { Agent } from '@mastra/core/agent';
 import { Workspace } from '@mastra/core/workspace';
-import { Agent37Sandbox } from '@agent37/mastra';
+import { Agent37Sandbox } from 'mastra-agent37';
 
 const router = createOpenAI({
   apiKey: process.env.AGENT37_API_KEY,
@@ -59,7 +59,7 @@ Run `node analyst.mjs`. Save the instance ID. The sum is `110`. The script [stop
 Save this as `resume.mjs` and run `node resume.mjs YOUR_INSTANCE_ID`. This example deletes the instance after reading the result.
 
 ```js
-import { Agent37Sandbox } from '@agent37/mastra';
+import { Agent37Sandbox } from 'mastra-agent37';
 
 const instanceId = process.argv[2];
 if (!instanceId) throw new Error('Pass the instance ID printed by analyst.mjs');
