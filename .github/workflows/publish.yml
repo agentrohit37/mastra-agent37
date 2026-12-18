@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   publish:
-    if: github.repository == 'agent37-platform/mastra-agent37' && github.ref == 'refs/heads/main'
+    if: github.repository == 'agentrohit37/mastra-agent37' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: npm
     permissions:

@@ -7,9 +7,9 @@
   "homepage": "https://www.agent37.com/docs",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/agent37-platform/mastra-agent37.git"
+    "url": "git+https://github.com/agentrohit37/mastra-agent37.git"
   },
-  "bugs": "https://github.com/agent37-platform/mastra-agent37/issues",
+  "bugs": "https://github.com/agentrohit37/mastra-agent37/issues",
   "keywords": ["mastra", "workspace", "sandbox", "agent37", "code-execution"],
   "type": "module",
   "main": "./dist/index.js",
