@@ -3,7 +3,10 @@ import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
-import { MastraSandbox, Workspace } from '@mastra/core/workspace';
+import { gzipSync } from 'node:zlib';
+import {
+  FileExistsError, FileNotFoundError, MastraSandbox, StaleFileError, UnsupportedGrepPatternError, Workspace,
+} from '@mastra/core/workspace';
 import { Agent37Sandbox } from '../dist/index.js';
 
 const apiKey = 'unit-test-only';
@@ -147,18 +150,19 @@ test('rejects invalid or mismatched instance responses and failed instances', as
   for (let n = 0; n < 3; n++) await assert.rejects(sandbox({ instanceId: id }).start());
 });
 
-test('unsupported capabilities are absent or explicitly rejected', async t => {
-  mock(t);
+test('unsupported capabilities are absent, and snapshot() does nothing as Mastra specifies', async t => {
+  const calls = mock(t);
   const sb = sandbox();
   assert.equal(sb.supportsCheckpoints, false);
-  for (const key of ['processes', 'mount', 'computer', 'networking']) assert.equal(sb[key], undefined);
-  await assert.rejects(sb.snapshot(), { code: 'UNSUPPORTED_FEATURE' });
+  for (const key of ['processes', 'mount', 'computer']) assert.equal(sb[key], undefined);
+  await sb.snapshot();
+  assert.equal(calls.length, 0);
 });
 
 test('rejects invalid commands, env and limits before lazy provisioning', async t => {
   const calls = mock(t);
   const sb = sandbox();
-  for (const command of [' ', 'echo \0', 'é'.repeat(64000)]) {
+  for (const command of [' ', 'echo \0', 'é'.repeat(600000)]) {
     await assert.rejects(sb.executeCommand(command), { code: 'INVALID_ARGUMENT' });
   }
   for (const opts of [{ timeout: 0 }, { timeout: 900000 }, { maxRetainedBytes: -1 },
@@ -244,9 +248,9 @@ test('checks the entire batch before uploading anything', async t => {
 
 test('publishes only the last chunk and cleans up a failed write', async t => {
   const calls = mock(t, instance, output, { ...output, exit_code: 1 }, output);
-  await assert.rejects(sandbox().writeFiles([{ path: 'dir/file', content: Buffer.alloc(100000) }]),
+  await assert.rejects(sandbox().writeFiles([{ path: 'dir/file', content: Buffer.alloc(600000) }]),
     { code: 'WRITE_FAILED' });
-  assert.ok(Buffer.byteLength(calls[1].body.command) < 126000);
+  assert.ok(Buffer.byteLength(JSON.stringify(calls[1].body)) < 1_000_000);
   assert.doesNotMatch(calls[1].body.command, /mv -fT/);
   assert.match(calls[2].body.command, /chmod 600 .*mv -fT .*'\/home\/node\/dir\/file'/);
   assert.match(calls[3].body.command, /^rm -f -- '\/home\/node\/dir\/\.mastra-/);
@@ -268,4 +272,156 @@ test('logs no key from an environment-based client and preserves file modes', as
     if (original === undefined) delete process.env.AGENT37_API_KEY;
     else process.env.AGENT37_API_KEY = original;
   }
+});
+
+test('maps template, shape, region, name and instance env, and refuses them for an existing instance', async t => {
+  const calls = mock(t, [201, instance]);
+  await sandbox({
+    template: 'my-coder@3', type: 'vm', region: 'eu', resources: { cpu: 4, memory: 8, disk: 12 },
+    instanceName: 'project', instanceEnv: { APP_ENV: 'dev' },
+  }).start();
+  assert.deepEqual(calls[0].body, {
+    template: 'my-coder@3', type: 'vm', region: 'eu', resources: { cpu: 4, memory: 8, disk: 12 },
+    name: 'project', env: { APP_ENV: 'dev' }, auto_sleep: true,
+  });
+  for (const opts of [{ template: 'x' }, { region: 'us' }, { resources: { cpu: 2 } }, { instanceName: 'x' },
+    { instanceEnv: {} }]) {
+    assert.throws(() => sandbox({ instanceId: id, ...opts }), { code: 'INVALID_ARGUMENT' });
+  }
+  for (const opts of [{ template: 'bad name' }, { region: 'mars' }, { resources: { gpu: 1 } }, { resources: { cpu: 0 } },
+    { instanceEnv: { lower: 'x' } }, { user: 'node' }, { platformEnv: 'none' }, { preview: { mode: 'x' } },
+    { preview: { ttlSeconds: 59 } }, { preview: { prefix: 'app' } }, { preview: { mode: 'public', prefix: '-app' } }]) {
+    assert.throws(() => sandbox(opts), { code: 'INVALID_ARGUMENT' });
+  }
+});
+
+test('runs commands and file operations as root only when asked', async t => {
+  const calls = mock(t, instance, output, output, instance, output, output, output);
+  const plain = sandbox();
+  await plain.executeCommand('true');
+  await plain.writeFiles([{ path: 'a', content: 'x' }]);
+  assert.equal(calls[1].body.user, undefined);
+  assert.equal(calls[2].body.user, undefined);
+  const root = sandbox({ user: 'root' });
+  await root.executeCommand('true');
+  await root.writeFiles([{ path: 'a', content: 'x' }]);
+  await root.filesystem.exists('a');
+  assert.deepEqual([calls[4], calls[5], calls[6]].map(c => c.body.user), ['root', 'root', 'root']);
+});
+
+test('sends the command on stdin, so a large one fits, and hides platform variables when asked', async t => {
+  const calls = mock(t, instance, output, instance, output);
+  const big = 'x'.repeat(300_000);
+  await sandbox({ platformEnv: 'strip' }).executeCommand(`printf %s ${big} | wc -c`);
+  const lines = calls[1].body.command.split('\n');
+  const [launch, spec, end] = lines.slice(-3);
+  assert.match(lines[0], /^python3 -I -c '/);
+  assert.match(launch, /' [0-9a-f-]{36} - <<'(MASTRA_SPEC_[0-9a-f]{32})'$/);
+  assert.equal(end, launch.match(/<<'(.*)'$/)[1]);
+  const [script, , , , hidden] = JSON.parse(spec);
+  assert.ok(script.includes(big));
+  assert.deepEqual(hidden, ['AGENT37_', 'OPENCLAW_']);
+  await sandbox().executeCommand('true');
+  assert.deepEqual(JSON.parse(calls[3].body.command.split('\n').at(-2))[4], []);
+});
+
+test('getPortUrl returns embed links by default, reuses them until near expiry, and needs a started sandbox', async t => {
+  const later = Math.floor(Date.now() / 1000) + 3600;
+  const soon = Math.floor(Date.now() / 1000) + 30;
+  const embed = `https://${id}-3000-abc.agent37.app/`;
+  const calls = mock(t, instance, output, { url: embed, expires_at: later },
+    { url: 'https://first.agent37.app/', expires_at: soon }, { url: 'https://second.agent37.app/', expires_at: later });
+  const sb = sandbox();
+  assert.equal(await sb.networking.getPortUrl(3000), null);
+  await sb.executeCommand('true');
+  assert.equal(await sb.networking.getPortUrl(3000), embed);
+  assert.equal(await sb.networking.getPortUrl(3000), embed);
+  assert.equal(calls[2].url, `${control}/${id}/signed-url`);
+  assert.deepEqual(calls[2].body, { port: 3000, ttl_seconds: 3600, embed: true });
+  assert.equal(await sb.networking.getPortUrl(4000), 'https://first.agent37.app/');
+  assert.equal(await sb.networking.getPortUrl(4000), 'https://second.agent37.app/');
+  for (const port of [0, 22022, 65536, 1.5]) assert.equal(await sb.networking.getPortUrl(port), null);
+  assert.equal(calls.length, 5);
+});
+
+test('public preview mode reuses an existing entry and reports a refusal as null', async t => {
+  const calls = mock(t, instance, output, [409, { error: { code: 'public_port_exists' } }],
+    { data: [{ port: 3000, url: 'https://app-ab12cd34ef.agent37.app' }] }, [500, { error: 'internal' }]);
+  const sb = sandbox({ preview: { mode: 'public', prefix: 'app' } });
+  await sb.executeCommand('true');
+  assert.equal(await sb.networking.getPortUrl(3000), 'https://app-ab12cd34ef.agent37.app');
+  assert.deepEqual(calls[2].body, { port: 3000, prefix: 'app' });
+  assert.equal(calls[3].method, 'GET');
+  assert.equal(await sb.networking.getPortUrl(3000), 'https://app-ab12cd34ef.agent37.app');
+  assert.equal(await sb.networking.getPortUrl(3001), null);
+});
+
+test('filesystem reads large files in chunks and maps exit codes to Mastra errors', async t => {
+  const chunk = 360 * 1024;
+  const big = Buffer.alloc(400 * 1024, 7);
+  const listing = 'f\tf\t5\t\ta.txt\0d\td\t4096\t\tsrc\0f\tl\t9\ta.txt\tlink\0N\tl\t0\tgone\tbroken\0';
+  const calls = mock(t, instance,
+    { ...output, stdout: `${big.length}\n${big.subarray(0, chunk).toString('base64')}` },
+    { ...output, stdout: big.subarray(chunk).toString('base64') },
+    { ...output, exit_code: 20 },
+    { ...output, exit_code: 22 }, output,
+    { ...output, exit_code: 25, stdout: '1700000001.250' }, output,
+    { ...output, stdout: 'regular file|12|1700000000.500|0\n' },
+    { ...output, stdout: gzipSync(listing).toString('base64') });
+  const fs = sandbox().filesystem;
+  assert.ok((await fs.readFile('big.bin')).equals(big));
+  assert.match(calls[2].body.command, /^dd if='\/home\/node\/big\.bin' bs=368640 skip=1 count=1/);
+  await assert.rejects(fs.readFile('/nope'), FileNotFoundError);
+  await assert.rejects(fs.writeFile('a', 'x', { overwrite: false }), FileExistsError);
+  assert.match(calls[5].body.command, /^rm -f -- '\/home\/node\/\.mastra-/);
+  await assert.rejects(fs.writeFile('a', 'x', { expectedMtime: new Date(1700000000500) }), error => {
+    assert.ok(error instanceof StaleFileError);
+    return true;
+  });
+  assert.match(calls[6].body.command, /!= 1700000000\.500/);
+  const stat = await fs.stat('a.txt');
+  assert.deepEqual([stat.type, stat.size, stat.path, stat.modifiedAt.getTime(), stat.mimeType],
+    ['file', 12, '/home/node/a.txt', 1700000000500, 'text/plain']);
+  assert.deepEqual(await fs.readdir('.'), [
+    { name: 'a.txt', type: 'file', size: 5 },
+    { name: 'src', type: 'directory' },
+    { name: 'link', type: 'file', isSymlink: true, symlinkTarget: 'a.txt' },
+  ]);
+});
+
+test('filesystem walk prunes inside the instance and returns paths relative to the root', async t => {
+  const listing = 'd\td\t4096\t\tsrc\0f\tf\t3\t\tsrc/a.ts\0d\td\t4096\t\t.git\0f\tf\t9\t\t.gitignore\0';
+  const calls = mock(t, instance, { ...output, stdout: gzipSync(listing).toString('base64') });
+  const entries = await sandbox().filesystem.walk('app', {
+    maxDepth: 3, includeGitignoreFiles: true, skipDirectoryNames: ['node_modules'],
+  });
+  assert.deepEqual(entries, [
+    { path: 'src', name: 'src', type: 'directory' },
+    { path: 'src/a.ts', name: 'a.ts', type: 'file', size: 3 },
+    { path: '.git', name: '.git', type: 'directory' },
+    { path: '.gitignore', name: '.gitignore', type: 'file', size: 9 },
+  ]);
+  const find = calls[1].body.command.split('\n').at(-1);
+  assert.match(find, /^find '\/home\/node\/app'\/ -mindepth 1 -maxdepth 3 /);
+  assert.match(find, /-name '\.\*' ! \\\( -type f -name \.gitignore \\\) \\\) -prune -o/);
+  assert.match(find, /-name 'node_modules' \\\) \\\) -prune -o/);
+  assert.match(find, /\| gzip -c \| base64 -w0$/);
+});
+
+test('filesystem grep parses ripgrep JSON and defers to Mastra when ripgrep is missing', async t => {
+  const file = '/home/node/src/a.ts';
+  const events = [
+    { type: 'begin', data: { path: { text: file } } },
+    { type: 'context', data: { path: { text: file }, line_number: 1, lines: { text: 'before\n' } } },
+    { type: 'match', data: { path: { text: file }, line_number: 2, lines: { text: 'é foo bar\n' }, submatches: [{ start: 3 }] } },
+  ].map(e => JSON.stringify(e)).join('\n');
+  const calls = mock(t, instance, { ...output, stdout: events, stderr: 'rg-exit=0\n' },
+    { ...output, stderr: 'sh: 1: rg: not found\nrg-exit=127\n' });
+  const fs = sandbox().filesystem;
+  const options = { pattern: 'foo', path: 'src', caseSensitive: true, includeHidden: false, contextLines: 1 };
+  assert.deepEqual(await fs.grep(options), [
+    { path: 'a.ts', matches: [{ line: 2, column: 2, text: 'é foo bar', before: ['before'], after: [] }] },
+  ]);
+  assert.match(calls[1].body.command, /rg --json .* -s -C 1 -e 'foo' -- '\/home\/node\/src'/);
+  await assert.rejects(fs.grep(options), UnsupportedGrepPatternError);
 });

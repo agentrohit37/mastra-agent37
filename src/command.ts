@@ -1,6 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { SandboxAbortError, SandboxError, type CommandResult, type ExecuteCommandOptions } from '@mastra/core/workspace';
-import type { Agent37Api } from './api.js';
+import { MAX_EXEC_BODY_BYTES, type Agent37Api, type ExecUser } from './api.js';
+
+/**
+ * What a command inherits from the instance's environment.
+ * - `inherit`: everything, including the variables Agent37 adds to every
+ *   instance (`AGENT37_*`, `OPENCLAW_*`). Some of them are tokens: the
+ *   managed-model token works on Agent37's LLM proxy, so code that reads it
+ *   can spend the workspace's model credit.
+ * - `strip`: everything except those variables. Use it when the sandbox runs
+ *   code you didn't write.
+ */
+export type PlatformEnv = 'inherit' | 'strip';
+
+/** Prefixes of the variables Agent37 puts in every instance's environment. */
+export const PLATFORM_ENV_PREFIXES = ['AGENT37_', 'OPENCLAW_'] as const;
 
 export function quote(value: string): string {
   if (typeof value !== 'string' || value.includes('\0')) {
@@ -11,18 +25,29 @@ export function quote(value: string): string {
 
 // A private socket lets a second exec ask this supervisor to stop its own child.
 // Never signal an unverified PID after a command may have finished.
+// The command arrives on stdin, not as an argument: Linux caps one argument at
+// 128 KiB, while Agent37 takes a request body up to 1 MB. For the same reason a
+// command over 100 KB runs from a private temp file instead of `sh -c`.
 const runner = String.raw`
-import json, os, select, socket, subprocess, sys, time
+import atexit, json, os, select, socket, subprocess, sys, tempfile, time
 token = sys.argv[1]
 address = '\0mastra-' + token
 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as stop:
     if len(sys.argv) == 2:
         stop.sendto(b'x', address)
         sys.exit(0)
-    cmd, cwd, env, timeout = json.loads(sys.argv[2])
+    cmd, cwd, env, timeout, hidden = json.loads(sys.stdin.read())
+    base = {k: v for k, v in os.environ.items() if not k.startswith(tuple(hidden))}
+    argv = ['/bin/sh', '-c', cmd]
+    if len(cmd.encode()) > 100000:
+        fd, script = tempfile.mkstemp(prefix='mastra-command-')
+        atexit.register(os.unlink, script)
+        with os.fdopen(fd, 'w') as f:
+            f.write(cmd)
+        argv = ['/bin/sh', script]
     stop.bind(address)
     try:
-        proc = subprocess.Popen(['/bin/sh', '-c', cmd], cwd=cwd, env={**os.environ, **env},
+        proc = subprocess.Popen(argv, cwd=cwd, env={**base, **env},
                                 stdin=subprocess.DEVNULL, start_new_session=True)
     except OSError as err:
         print(err.strerror, file=sys.stderr)
@@ -44,7 +69,13 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as stop:
     sys.exit(proc.returncode if proc.returncode >= 0 else 128 - proc.returncode)
 `;
 
-export function prepare(command: string, args: string[], options: ExecuteCommandOptions) {
+export interface RunAs {
+  user?: ExecUser;
+  platformEnv?: PlatformEnv;
+}
+
+export function prepare(command: string, args: string[], options: ExecuteCommandOptions, runAs: RunAs = {}) {
+  const { user = 'default', platformEnv = 'inherit' } = runAs;
   const { timeout = 300_000, cwd, env = {}, maxRetainedBytes = Infinity } = options;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 890_000) {
     throw new SandboxError('timeout must be 1–890000 milliseconds', 'INVALID_ARGUMENT');
@@ -62,12 +93,16 @@ export function prepare(command: string, args: string[], options: ExecuteCommand
 
   const token = randomUUID();
   const script = [command, ...args.map(quote)].join(' ');
-  const spec = JSON.stringify([script, cwd, env, timeout]);
+  const hidden = platformEnv === 'strip' ? PLATFORM_ENV_PREFIXES : [];
+  // JSON.stringify escapes every newline, so the spec is one line and can't end the heredoc early.
+  const spec = JSON.stringify([script, cwd, env, timeout, hidden]);
   const supervisor = `python3 -I -c ${quote(runner)} ${token}`;
-  const launch = `${supervisor} ${quote(spec)}`;
-  // The entire script must also fit in one Linux sh -c argument.
-  if (Buffer.byteLength(launch) > 126_000) {
-    throw new SandboxError('Command too large. Use writeFiles for larger scripts.', 'INVALID_ARGUMENT');
+  const delimiter = `MASTRA_SPEC_${token.replaceAll('-', '')}`;
+  // The `-` argument selects run mode (read the spec from stdin); without it the runner sends a stop.
+  const launch = `${supervisor} - <<'${delimiter}'\n${spec}\n${delimiter}`;
+  // The request body (command plus JSON escaping) must fit Agent37's 1 MB cap.
+  if (Buffer.byteLength(JSON.stringify({ command: launch, name: token, user })) > MAX_EXEC_BODY_BYTES) {
+    throw new SandboxError('Command too large for one Agent37 request (1 MB). Upload large data with writeFiles.', 'INVALID_ARGUMENT');
   }
 
   return async (api: Agent37Api, id: string): Promise<CommandResult> => {
@@ -77,7 +112,7 @@ export function prepare(command: string, args: string[], options: ExecuteCommand
     const cancel = async () => {
       // Send the stop request before closing the original connection.
       try {
-        await api.exec(id, supervisor, AbortSignal.timeout(3000));
+        await api.exec(id, supervisor, AbortSignal.timeout(3000), user);
       } catch {
         // The supervisor may already be gone. Never promise a remote kill.
       } finally {
@@ -85,7 +120,7 @@ export function prepare(command: string, args: string[], options: ExecuteCommand
       }
     };
     signal?.addEventListener('abort', cancel, { once: true });
-    const output = await api.exec(id, launch, request.signal).finally(() => {
+    const output = await api.exec(id, launch, request.signal, user).finally(() => {
       signal?.removeEventListener('abort', cancel);
       if (signal?.aborted) throw new SandboxAbortError('Command (it may still be running)', signal.reason);
     });

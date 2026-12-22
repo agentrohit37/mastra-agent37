@@ -13,8 +13,16 @@ export function validateId(id: string): void {
 }
 
 type Instance = { id: string; status: string; created?: number };
-type Output = { exit_code: number; stdout: string; stderr: string; truncated: boolean };
+export type Output = { exit_code: number; stdout: string; stderr: string; truncated: boolean };
 type Reply = { status: number; body: Record<string, unknown> };
+
+/** Who runs an exec: the image's default user, or root. Agent37 accepts nothing else. */
+export type ExecUser = 'default' | 'root';
+
+/** The 1 MB cap Agent37 puts on a whole exec request body, with room for the JSON around the command. */
+export const MAX_EXEC_BODY_BYTES = 1_000_000;
+
+export type PortUrl = { url: string; expiresAt?: Date };
 
 function invalidReply(): never {
   throw new SandboxError('Invalid Agent37 response', 'INVALID_RESPONSE');
@@ -115,13 +123,45 @@ export class Agent37Api {
     }
   }
 
-  async exec(id: string, command: string, signal?: AbortSignal): Promise<Output> {
-    const { body } = await this.#request('POST', `/${id}/exec`, { command, name: randomUUID() }, signal);
+  async exec(id: string, command: string, signal?: AbortSignal, user: ExecUser = 'default'): Promise<Output> {
+    const request = { command, name: randomUUID(), ...(user === 'root' && { user: 'root' }) };
+    const { body } = await this.#request('POST', `/${id}/exec`, request, signal);
     if (!Number.isInteger(body.exit_code) || typeof body.stdout !== 'string' ||
         typeof body.stderr !== 'string' || typeof body.truncated !== 'boolean') invalidReply();
     if (body.truncated) {
       throw new SandboxError('Agent37 truncated stdout or stderr at 512 KB. Redirect large output to a file.', 'OUTPUT_TRUNCATED');
     }
     return body as Output;
+  }
+
+  /**
+   * A browser URL for a port. With `embed` the token is part of the hostname,
+   * so every request a framed page makes carries it; without it the first
+   * request turns the token into a `SameSite=Lax` cookie, which a page framed
+   * by another site never sends.
+   */
+  async signedUrl(id: string, port: number, ttlSeconds: number, embed: boolean): Promise<PortUrl> {
+    const { body } = await this.#request('POST', `/${id}/signed-url`,
+      { port, ttl_seconds: ttlSeconds, ...(embed && { embed: true }) });
+    if (typeof body.url !== 'string' || !body.url.startsWith('https://')) invalidReply();
+    const expires = typeof body.expires_at === 'number' ? new Date(body.expires_at * 1000) : undefined;
+    return { url: body.url, ...(expires && { expiresAt: expires }) };
+  }
+
+  /** The unauthenticated URL of a public port, creating the port's entry if it has none. */
+  async publicPort(id: string, port: number, prefix?: string): Promise<PortUrl> {
+    try {
+      const { body } = await this.#request('POST', `/${id}/public-ports`, { port, ...(prefix && { prefix }) });
+      if (typeof body.url !== 'string') invalidReply();
+      return { url: body.url };
+    } catch (error) {
+      // One URL per port: an existing entry (made by an earlier process) is reused as it is.
+      if (!(error instanceof SandboxError) || error.details?.code !== 'public_port_exists') throw error;
+      const { body } = await this.#request('GET', `/${id}/public-ports`);
+      const list = Array.isArray(body.data) ? body.data : Array.isArray(body.public_ports) ? body.public_ports : [];
+      const entry = list.find((p: { port?: unknown }) => p?.port === port) as { url?: unknown } | undefined;
+      if (typeof entry?.url !== 'string') invalidReply();
+      return { url: entry.url };
+    }
   }
 }
